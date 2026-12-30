@@ -146,6 +146,12 @@ Some Eleventy sites don't use Categories to, you know, categorize posts. Use the
 
 Default: `true`.
 
+### `promptTag`
+
+Use the `promptTag` configuration setting (set `promptTag` to `true`) to scan existing posts for `tags` front matter values and prompt for tag selection during post creation, just like `promptCategory` does for categories. When `promptTag` is `false`, the utility skips building the tag list and prompting for tags.
+
+Default: `false`.
+
 ### `promptTargetFolder`
 
 When you're working in an Eleventy project that stores post content in multiple folders (for example `posts` and `news`), enable the `promptTargetFolder` option (set `promptTargetFolder` to `true` in the configuration file) to have the utility prompt you to select the target folder when creating a new post. 

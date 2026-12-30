@@ -41,7 +41,9 @@ type ConfigObject = {
   // added in 0.0.16
   timeStamp: boolean;
   // added in 0.0.19
-  hiddenExtension: boolean
+  hiddenExtension: boolean;
+  // added for tag prompt support
+  promptTag: boolean;
 }
 
 type ConfigValidation = {
@@ -77,10 +79,9 @@ const HIDDEN_EXTENSION = '.hidden';
 const TEMPLATE_ROOT = '11ty-np';
 const TEMPLATE_FILE_DEFAULT = TEMPLATE_ROOT + '.md';
 const UNCATEGORIZED_STRING = 'Uncategorized';
+const UNTAGGED_STRING = 'Untagged';
 const YAML_PATTERN = /(?<=---[\r\n]).*?(?=[\r\n]---)/s
 
-var categories: Choice[] = [];
-var hasBlankCategory: boolean = false;
 var templateExtension: string;
 
 // ====================================
@@ -194,10 +195,20 @@ function getTemplateFileList(dirPath: string, debugMode: boolean): PromptSelecti
   return fileList;
 }
 
-function buildCategoryList(fileList: String[], debugMode: boolean): Choice[] {
+/**
+ * Scans post files for a front matter taxonomy field (`categories` or `tags`)
+ * and returns deduplicated prompt choices including an empty-selection option.
+ */
+function buildTaxonomyList(
+  fileList: String[],
+  fieldName: 'categories' | 'tags',
+  emptyLabel: string,
+  debugMode: boolean
+): Choice[] {
   if (debugMode) console.log();
-  log.debug('Building category list...');
-  let categories: Choice[] = [];
+  log.debug(`Building ${fieldName} list...`);
+  let choices: Choice[] = [];
+  let hasBlank = false;
   for (var fileName of fileList) {
     log.debug(`Parsing ${fileName}`);
     if (path.extname(fileName.toString().toLocaleLowerCase()) !== '.json') {
@@ -205,27 +216,29 @@ function buildCategoryList(fileList: String[], debugMode: boolean): Choice[] {
       var postFile = fs.readFileSync(fileName.toString(), 'utf8');
       // Get the first YAML block from the file
       var YAMLDoc: any[] = YAML.parseAllDocuments(postFile, { logLevel: 'silent' });
-      var content = YAMLDoc[0].toJSON();
-      // Does the post have a category?
-      var categoriesString: string = (content.categories) ? content.categories.toString() : '';
-      if (categoriesString.length < 1) {
-        categoriesString = UNCATEGORIZED_STRING;
-        hasBlankCategory = true;
+      var content = YAMLDoc[0]?.toJSON() ?? {};
+      // Does the post have the requested front matter field?
+      var rawValue = content ? content[fieldName] : undefined;
+      var valueString: string = rawValue ? rawValue.toString() : '';
+      if (valueString.length < 1) {
+        valueString = emptyLabel;
+        hasBlank = true;
       }
-      // split the category list into an array, just in case
-      var catArray = categoriesString.split(',');
+      // split the list into an array, just in case
+      var valueArray = valueString.split(',');
       // loop through the array
-      for (var cat of catArray) {
+      for (var rawItem of valueArray) {
         // Remove leading and trailing spaces
-        var category = cat.trim();
-        // Does the category already exist in the list?
-        var idx = categories.findIndex((item) => item.title === category);
+        var item = rawItem.trim();
+        if (item.length < 1) continue;
+        // Does the item already exist in the list?
+        var idx = choices.findIndex((choice) => choice.title === item);
         if (idx < 0) {
-          log.debug(`Found category: ${category}`);
-          if (category === UNCATEGORIZED_STRING) {
-            categories.push({ title: UNCATEGORIZED_STRING, value: '' });
+          log.debug(`Found ${fieldName}: ${item}`);
+          if (item === emptyLabel) {
+            choices.push({ title: emptyLabel, value: '' });
           } else {
-            categories.push({ title: category, value: category });
+            choices.push({ title: item, value: item });
           }
         }
       }
@@ -233,11 +246,51 @@ function buildCategoryList(fileList: String[], debugMode: boolean): Choice[] {
       log.debug(`Skipping ${fileName}`);
     }
   }
-  // Add an uncategorized option if needed
-  if (!hasBlankCategory) {
-    categories.push({ title: UNCATEGORIZED_STRING, value: '' });
+  // Add an empty option if needed
+  if (!hasBlank) {
+    choices.push({ title: emptyLabel, value: '' });
   }
-  return categories;
+  return choices;
+}
+
+/**
+ * Builds a sorted multiselect prompt configuration for a front matter taxonomy field.
+ */
+function buildTaxonomyPrompt(
+  fileList: String[],
+  fieldName: 'categories' | 'tags',
+  emptyLabel: string,
+  promptName: string,
+  message: string,
+  debugMode: boolean
+): any | null {
+  let choices = buildTaxonomyList(fileList, fieldName, emptyLabel, debugMode);
+  if (choices.length > 0) log.debug(`Found ${choices.length} ${fieldName}`);
+  choices = choices.sort(compareFunction);
+  if (debugMode) console.table(choices);
+  if (choices.length > 0) {
+    return {
+      type: 'multiselect',
+      name: promptName,
+      message,
+      choices,
+      initial: 0
+    };
+  }
+  return null;
+}
+
+/**
+ * Resolves multiselect taxonomy choices, clearing selections if the empty sentinel was picked.
+ */
+function resolveTaxonomySelection(selected: string[] | undefined, emptyLabel: string, fieldLabel: string): string[] {
+  if (selected && selected.length > 0) {
+    if (!selected.includes('')) {
+      return [...selected];
+    }
+    log.info(`\n${emptyLabel} selected, ignoring other selected ${fieldLabel}`);
+  }
+  return [];
 }
 
 function directoryExists(filePath: string): boolean {
@@ -274,6 +327,7 @@ function buildConfigObject(): ConfigObject {
     paragraphCount: DEFAULT_PARAGRAPH_COUNT,
     postsFolder: findFilePath('posts', theFolders),
     promptCategory: true,
+    promptTag: false,
     promptTargetFolder: false,
     promptTemplateFile: false,
     templateFile: TEMPLATE_FILE_DEFAULT,
@@ -420,26 +474,37 @@ const questions: any[] = [
     message: 'Enter a title for the post:'
   }];
 
-if (configObject.promptCategory) {
-  let fileList = getFileList(configObject.postsFolder, debugMode);
+let fileList: String[] = [];
+if (configObject.promptCategory || configObject.promptTag) {
+  fileList = getFileList(configObject.postsFolder, debugMode);
   log.debug(`Located ${fileList.length} post files`);
-  if (fileList.length > 0) {
-    if (debugMode) console.dir(fileList);
-    // build the categories list
-    categories = buildCategoryList(fileList, debugMode);
-    // do we have any categories?
-    if (categories.length > 0) log.debug(`Found ${categories.length} categories`);
-    categories = categories.sort(compareFunction);
-    if (debugMode) console.table(categories);
-    // If we have categories to pick from, then add the category prompt to the questions array
-    if (categories.length > 0) questions.push({
-      type: 'multiselect',
-      name: 'postCategories',
-      message: 'Select one or more categories from the list below:',
-      choices: categories,
-      initial: 0
-    });
-  }
+  if (fileList.length > 0 && debugMode) console.dir(fileList);
+}
+
+if (configObject.promptCategory && fileList.length > 0) {
+  // If we have categories to pick from, then add the category prompt to the questions array
+  const categoryPrompt = buildTaxonomyPrompt(
+    fileList,
+    'categories',
+    UNCATEGORIZED_STRING,
+    'postCategories',
+    'Select one or more categories from the list below:',
+    debugMode
+  );
+  if (categoryPrompt) questions.push(categoryPrompt);
+}
+
+if (configObject.promptTag && fileList.length > 0) {
+  // If we have tags to pick from, then add the tag prompt to the questions array
+  const tagPrompt = buildTaxonomyPrompt(
+    fileList,
+    'tags',
+    UNTAGGED_STRING,
+    'postTags',
+    'Select one or more tags from the list below:',
+    debugMode
+  );
+  if (tagPrompt) questions.push(tagPrompt);
 }
 
 if (configObject.promptTargetFolder) {
@@ -485,18 +550,15 @@ log.debug(`\nTitle: ${postTitle}`);
 // start with an empty array, assumes no selected category
 let catList: string[] = [];
 if (configObject.promptCategory) {
-  // do we have any categories?
-  if (response.postCategories && response.postCategories.length > 0) {
-    // did the user select the uncategorized category?
-    if (!response.postCategories.includes('')) {
-      // no, so append the selected categories to the catList array
-      catList = catList.concat(response.postCategories);
-    } else {
-      // let the user know we're ignoring the other categories
-      log.info('\nUncategorized selected, ignoring other selected categories');
-    }
-  }
+  catList = resolveTaxonomySelection(response.postCategories, UNCATEGORIZED_STRING, 'categories');
   if (debugMode) console.dir(catList);
+}
+
+// start with an empty array, assumes no selected tag
+let tagList: string[] = [];
+if (configObject.promptTag) {
+  tagList = resolveTaxonomySelection(response.postTags, UNTAGGED_STRING, 'tags');
+  if (debugMode) console.dir(tagList);
 }
 
 // set the template file name
@@ -570,6 +632,11 @@ if (configObject.timeStamp) {
 if (configObject.promptCategory) {
   // add the category list to the document
   templateFrontmatter.categories = catList;
+}
+
+if (configObject.promptTag) {
+  // add the tag list to the document
+  templateFrontmatter.tags = tagList;
 }
 
 // Check all front matter properties and ensure they are not null
