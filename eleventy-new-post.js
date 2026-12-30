@@ -16,9 +16,8 @@ const HIDDEN_EXTENSION = '.hidden';
 const TEMPLATE_ROOT = '11ty-np';
 const TEMPLATE_FILE_DEFAULT = TEMPLATE_ROOT + '.md';
 const UNCATEGORIZED_STRING = 'Uncategorized';
+const UNTAGGED_STRING = 'Untagged';
 const YAML_PATTERN = /(?<=---[\r\n]).*?(?=[\r\n]---)/s;
-var categories = [];
-var hasBlankCategory = false;
 var templateExtension;
 function zeroPad(tmpVal, numChars = 2) {
     return tmpVal.toString().padStart(numChars, '0');
@@ -118,33 +117,37 @@ function getTemplateFileList(dirPath, debugMode) {
     });
     return fileList;
 }
-function buildCategoryList(fileList, debugMode) {
+function buildTaxonomyList(fileList, fieldName, emptyLabel, debugMode) {
     if (debugMode)
         console.log();
-    log.debug('Building category list...');
-    let categories = [];
+    log.debug(`Building ${fieldName} list...`);
+    let choices = [];
+    let hasBlank = false;
     for (var fileName of fileList) {
         log.debug(`Parsing ${fileName}`);
         if (path.extname(fileName.toString().toLocaleLowerCase()) !== '.json') {
             var postFile = fs.readFileSync(fileName.toString(), 'utf8');
             var YAMLDoc = YAML.parseAllDocuments(postFile, { logLevel: 'silent' });
-            var content = YAMLDoc[0].toJSON();
-            var categoriesString = (content.categories) ? content.categories.toString() : '';
-            if (categoriesString.length < 1) {
-                categoriesString = UNCATEGORIZED_STRING;
-                hasBlankCategory = true;
+            var content = YAMLDoc[0]?.toJSON() ?? {};
+            var rawValue = content ? content[fieldName] : undefined;
+            var valueString = rawValue ? rawValue.toString() : '';
+            if (valueString.length < 1) {
+                valueString = emptyLabel;
+                hasBlank = true;
             }
-            var catArray = categoriesString.split(',');
-            for (var cat of catArray) {
-                var category = cat.trim();
-                var idx = categories.findIndex((item) => item.title === category);
+            var valueArray = valueString.split(',');
+            for (var rawItem of valueArray) {
+                var item = rawItem.trim();
+                if (item.length < 1)
+                    continue;
+                var idx = choices.findIndex((choice) => choice.title === item);
                 if (idx < 0) {
-                    log.debug(`Found category: ${category}`);
-                    if (category === UNCATEGORIZED_STRING) {
-                        categories.push({ title: UNCATEGORIZED_STRING, value: '' });
+                    log.debug(`Found ${fieldName}: ${item}`);
+                    if (item === emptyLabel) {
+                        choices.push({ title: emptyLabel, value: '' });
                     }
                     else {
-                        categories.push({ title: category, value: category });
+                        choices.push({ title: item, value: item });
                     }
                 }
             }
@@ -153,10 +156,37 @@ function buildCategoryList(fileList, debugMode) {
             log.debug(`Skipping ${fileName}`);
         }
     }
-    if (!hasBlankCategory) {
-        categories.push({ title: UNCATEGORIZED_STRING, value: '' });
+    if (!hasBlank) {
+        choices.push({ title: emptyLabel, value: '' });
     }
-    return categories;
+    return choices;
+}
+function buildTaxonomyPrompt(fileList, fieldName, emptyLabel, promptName, message, debugMode) {
+    let choices = buildTaxonomyList(fileList, fieldName, emptyLabel, debugMode);
+    if (choices.length > 0)
+        log.debug(`Found ${choices.length} ${fieldName}`);
+    choices = choices.sort(compareFunction);
+    if (debugMode)
+        console.table(choices);
+    if (choices.length > 0) {
+        return {
+            type: 'multiselect',
+            name: promptName,
+            message,
+            choices,
+            initial: 0
+        };
+    }
+    return null;
+}
+function resolveTaxonomySelection(selected, emptyLabel, fieldLabel) {
+    if (selected && selected.length > 0) {
+        if (!selected.includes('')) {
+            return [...selected];
+        }
+        log.info(`\n${emptyLabel} selected, ignoring other selected ${fieldLabel}`);
+    }
+    return [];
 }
 function directoryExists(filePath) {
     if (fs.existsSync(filePath)) {
@@ -190,6 +220,7 @@ function buildConfigObject() {
         paragraphCount: DEFAULT_PARAGRAPH_COUNT,
         postsFolder: findFilePath('posts', theFolders),
         promptCategory: true,
+        promptTag: false,
         promptTargetFolder: false,
         promptTemplateFile: false,
         templateFile: TEMPLATE_FILE_DEFAULT,
@@ -303,27 +334,22 @@ const questions = [
         message: 'Enter a title for the post:'
     }
 ];
-if (configObject.promptCategory) {
-    let fileList = getFileList(configObject.postsFolder, debugMode);
+let fileList = [];
+if (configObject.promptCategory || configObject.promptTag) {
+    fileList = getFileList(configObject.postsFolder, debugMode);
     log.debug(`Located ${fileList.length} post files`);
-    if (fileList.length > 0) {
-        if (debugMode)
-            console.dir(fileList);
-        categories = buildCategoryList(fileList, debugMode);
-        if (categories.length > 0)
-            log.debug(`Found ${categories.length} categories`);
-        categories = categories.sort(compareFunction);
-        if (debugMode)
-            console.table(categories);
-        if (categories.length > 0)
-            questions.push({
-                type: 'multiselect',
-                name: 'postCategories',
-                message: 'Select one or more categories from the list below:',
-                choices: categories,
-                initial: 0
-            });
-    }
+    if (fileList.length > 0 && debugMode)
+        console.dir(fileList);
+}
+if (configObject.promptCategory && fileList.length > 0) {
+    const categoryPrompt = buildTaxonomyPrompt(fileList, 'categories', UNCATEGORIZED_STRING, 'postCategories', 'Select one or more categories from the list below:', debugMode);
+    if (categoryPrompt)
+        questions.push(categoryPrompt);
+}
+if (configObject.promptTag && fileList.length > 0) {
+    const tagPrompt = buildTaxonomyPrompt(fileList, 'tags', UNTAGGED_STRING, 'postTags', 'Select one or more tags from the list below:', debugMode);
+    if (tagPrompt)
+        questions.push(tagPrompt);
 }
 if (configObject.promptTargetFolder) {
     var targetFolders = getAllFolders(configObject.postsFolder);
@@ -361,16 +387,15 @@ let postTitle = response.postTitle.trim();
 log.debug(`\nTitle: ${postTitle}`);
 let catList = [];
 if (configObject.promptCategory) {
-    if (response.postCategories && response.postCategories.length > 0) {
-        if (!response.postCategories.includes('')) {
-            catList = catList.concat(response.postCategories);
-        }
-        else {
-            log.info('\nUncategorized selected, ignoring other selected categories');
-        }
-    }
+    catList = resolveTaxonomySelection(response.postCategories, UNCATEGORIZED_STRING, 'categories');
     if (debugMode)
         console.dir(catList);
+}
+let tagList = [];
+if (configObject.promptTag) {
+    tagList = resolveTaxonomySelection(response.postTags, UNTAGGED_STRING, 'tags');
+    if (debugMode)
+        console.dir(tagList);
 }
 var templateFileName = configObject.promptTemplateFile ? response.templateFile : configObject.templateFile;
 log.debug(`Template file: ${templateFileName}`);
@@ -418,6 +443,9 @@ if (configObject.timeStamp) {
 }
 if (configObject.promptCategory) {
     templateFrontmatter.categories = catList;
+}
+if (configObject.promptTag) {
+    templateFrontmatter.tags = tagList;
 }
 for (var key in templateFrontmatter) {
     if (templateFrontmatter[key] == null)
